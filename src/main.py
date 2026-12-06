@@ -17,7 +17,9 @@ from rose.personality import get_personality, reload_personality
 from rose.memory import get_memory
 from rose.llm import NIMClient, NIMConfig
 from rose.voice import get_tts, get_stt, VoiceSettings, STTSettings
+from rose.tools import create_default_registry, Agent
 from utils.config import get_config
+from typing import Any
 
 
 class Rose:
@@ -41,6 +43,10 @@ class Rose:
         )
         self.nim = NIMClient(nim_config)
 
+        # Tool registry and agent
+        self.tool_registry = create_default_registry()
+        self.agent = Agent(self.nim, self.tool_registry)
+
         # TTS settings from config (settings.yaml)
         tts_settings = VoiceSettings(
             voice=cfg.voice_tts_voice,
@@ -62,7 +68,7 @@ class Rose:
         self.stt = get_stt(stt_settings)
 
         # Conversation state
-        self.history: list[dict[str, str]] = []
+        self.history: list[dict[str, Any]] = []
         self.current_mode = "friend"
         self.running = False
 
@@ -154,7 +160,7 @@ class Rose:
         return any(word in text_lower for word in exit_words)
 
     async def _process_input(self, user_input: str) -> None:
-        """Process user input through ROSE's pipeline."""
+        """Process user input through ROSE's pipeline with tool support."""
         # Detect personality mode
         self.current_mode = self.personality.detect_mode(user_input)
 
@@ -168,14 +174,16 @@ class Rose:
             conversation_history=history_text,
         )
 
-        # Get response from NIM
-        response = await self.nim.chat_with_history(
+        # Get response from Agent (handles tool calls)
+        response = await self.agent.run(
             user_message=user_input,
             system_prompt=system_prompt,
             history=self.history,
         )
 
-        # Update history
+        # Update history (Agent updates history internally with tool calls)
+        # We need to reconstruct the final state - Agent returns only final text
+        # For simplicity, add user and assistant messages
         self.history.append({"role": "user", "content": user_input})
         self.history.append({"role": "assistant", "content": response})
 
@@ -190,14 +198,29 @@ class Rose:
         self._maybe_learn(user_input, response)
 
     def _format_history(self) -> str:
-        """Format recent history for system prompt."""
+        """Format recent history for system prompt (handles tool messages)."""
         if not self.history:
             return "(start of conversation)"
 
         lines = []
         for msg in self.history[-10:]:  # Last 10 messages
-            role = "You" if msg["role"] == "user" else "Rose"
-            lines.append(f"{role}: {msg['content']}")
+            role = msg.get("role", "unknown")
+            if role == "user":
+                lines.append(f"You: {msg.get('content', '')}")
+            elif role == "assistant":
+                content = msg.get("content", "")
+                if content:
+                    lines.append(f"Rose: {content}")
+                # Tool calls are shown as [tool: name]
+                tool_calls = msg.get("tool_calls", [])
+                for tc in tool_calls:
+                    name = tc.get("function", {}).get("name", "unknown")
+                    args = tc.get("function", {}).get("arguments", "{}")
+                    lines.append(f"[Rose called tool: {name}({args})]")
+            elif role == "tool":
+                name = msg.get("name", "unknown")
+                content = msg.get("content", "")
+                lines.append(f"[Tool {name} returned: {content[:200]}]")
         return "\n".join(lines)
 
     def _maybe_learn(self, user_input: str, response: str) -> None:

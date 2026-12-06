@@ -1,6 +1,7 @@
 """
 NVIDIA NIM Client for ROSE
 HTTP client for chatting with NVIDIA NIM-hosted models.
+Supports OpenAI-compatible function calling.
 """
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -35,6 +36,23 @@ class NIMConfig:
             max_tokens=int(os.getenv("NIM_MAX_TOKENS", "1024")),
             top_p=float(os.getenv("NIM_TOP_P", "0.9")),
         )
+
+
+@dataclass
+class ToolCall:
+    """A tool call from the model."""
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class ChatResponse:
+    """Structured response from chat completion."""
+    content: str | None
+    tool_calls: list[ToolCall] | None
+    finish_reason: str
+    reasoning: str | None = None
 
 
 class NIMClient:
@@ -64,24 +82,29 @@ class NIMClient:
 
     async def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
         stream: bool = False,
-    ) -> str | AsyncIterator[str]:
+    ) -> ChatResponse | AsyncIterator[str]:
         """
-        Send a chat completion request.
+        Send a chat completion request with optional function calling.
 
         Args:
-            messages: List of {"role": "user|assistant", "content": "..."}
+            messages: List of {"role": "user|assistant|tool", "content": "...", "tool_calls": [...], "tool_call_id": "..."}
             system_prompt: Optional system prompt (prepended as system message)
             temperature: Override default temperature
             max_tokens: Override default max_tokens
-            stream: If True, return async iterator of chunks
+            tools: List of tool definitions in OpenAI format
+            tool_choice: "auto", "none", or {"type": "function", "function": {"name": "..."}}
+            stream: If True, return async iterator of text chunks (no tool calls)
 
         Returns:
-            Full response text (if stream=False) or async iterator of chunks
+            ChatResponse with content and/or tool_calls (if stream=False)
+            AsyncIterator of text chunks (if stream=True)
         """
         # Build messages with system prompt
         full_messages = []
@@ -89,7 +112,7 @@ class NIMClient:
             full_messages.append({"role": "system", "content": system_prompt})
         full_messages.extend(messages)
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": full_messages,
             "temperature": temperature if temperature is not None else self.config.temperature,
@@ -98,20 +121,44 @@ class NIMClient:
             "stream": stream,
         }
 
+        if tools:
+            payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
+
         if stream:
             return self._stream_chat(payload)
         else:
             return await self._single_chat(payload)
 
-    async def _single_chat(self, payload: dict[str, Any]) -> str:
-        """Non-streaming chat completion."""
+    async def _single_chat(self, payload: dict[str, Any]) -> ChatResponse:
+        """Non-streaming chat completion with tool call support."""
         response = await self.client.post("/chat/completions", json=payload)
         response.raise_for_status()
         data = response.json()
-        return data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        message = choice["message"]
+
+        tool_calls = None
+        if message.get("tool_calls"):
+            tool_calls = [
+                ToolCall(
+                    id=tc["id"],
+                    name=tc["function"]["name"],
+                    arguments=json.loads(tc["function"]["arguments"]),
+                )
+                for tc in message["tool_calls"]
+            ]
+
+        return ChatResponse(
+            content=message.get("content"),
+            tool_calls=tool_calls,
+            finish_reason=choice["finish_reason"],
+            reasoning=message.get("reasoning_content"),
+        )
 
     async def _stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[str]:
-        """Streaming chat completion - yields text chunks."""
+        """Streaming chat completion - yields text chunks (no tool calls in stream)."""
         async with self.client.stream("POST", "/chat/completions", json=payload) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
@@ -132,19 +179,20 @@ class NIMClient:
     # ──────────────────────────────────────────────────────────────
 
     async def simple_chat(self, user_message: str, system_prompt: str) -> str:
-        """One-shot chat with system prompt."""
-        return await self.chat(
+        """One-shot chat with system prompt (returns text only)."""
+        resp = await self.chat(
             messages=[{"role": "user", "content": user_message}],
             system_prompt=system_prompt,
         )
+        return resp.content or ""
 
     async def chat_with_history(
         self,
         user_message: str,
         system_prompt: str,
-        history: list[dict[str, str]],
-    ) -> str:
-        """Chat with conversation history."""
+        history: list[dict[str, Any]],
+    ) -> ChatResponse:
+        """Chat with conversation history, returns structured response."""
         messages = history + [{"role": "user", "content": user_message}]
         return await self.chat(messages=messages, system_prompt=system_prompt)
 
