@@ -1,0 +1,32 @@
+# ROSE Settings Configuration
+# Environment variables override these (e.g., NIM_API_KEY)
+
+nim:
+  endpoint: "https://integrate.api.nvidia.com/v1"
+  model: "nvidia/nemotron-3-ultra-550b-a55b"
+  # api_key: set via NIM_API_KEY environment variable
+  temperature: 0.7
+  max_tokens: 1024
+  top_p: 0.9
+
+voice:
+  tts:
+    voice: "en-ZA-LeahNeural"
+    rate: "+0%"
+    volume: "+0%"
+    pitch: "+0Hz"
+  stt:
+    model_size: "base"        # tiny, base, small, medium, large-v3
+    device: "auto"            # auto, cpu, cuda
+    compute_type: "auto"      # auto, int8, float16, float32
+    language: "en"
+    vad_filter: false         # Voice activity detection (whisper VAD)
+    silence_threshold: 0.0005 # RMS threshold for voice detection (0-1)
+
+memory:
+  path: "memory/memory.json"
+
+personality:
+  config: "config/personality.yaml"
+
+debug: false
